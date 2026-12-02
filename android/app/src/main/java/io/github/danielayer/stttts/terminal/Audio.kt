@@ -67,11 +67,16 @@ class Mic(private val onFrame: (ByteArray) -> Unit) {
 }
 
 /**
- * Speaker: plays the server's PCM as it arrives. The server paces audio in real time with
- * ~300 ms lead, so a small queue is enough. flush() drops everything (on `interrupted`).
+ * Speaker: plays PCM as it arrives. SaH sends a reply as fast as it synthesizes it, so the
+ * queue can run seconds ahead of playback. afterDrain() runs a callback once everything
+ * queued before it has played. flush() drops everything (closing the session).
  */
 class Speaker {
-    private val queue = LinkedBlockingQueue<Pair<ByteArray, Int>>()
+    private sealed interface Item
+    private class Pcm(val data: ByteArray, val rate: Int) : Item
+    private class Drained(val callback: () -> Unit) : Item
+
+    private val queue = LinkedBlockingQueue<Item>()
     @Volatile private var running = true
     @Volatile private var generation = 0
     private var track: AudioTrack? = null
@@ -80,20 +85,37 @@ class Speaker {
 
     private val worker = Thread({
         while (running) {
-            val (pcm, rate) = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+            val item = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
             val gen = generation
-            val t = synchronized(lock) { trackFor(rate) }
-            var off = 0
-            while (running && off < pcm.size && gen == generation) {
-                val n = t.write(pcm, off, minOf(pcm.size - off, 4096))
-                if (n <= 0) break
-                off += n
+            when (item) {
+                is Pcm -> {
+                    val t = synchronized(lock) { trackFor(item.rate) }
+                    var off = 0
+                    while (running && off < item.data.size && gen == generation) {
+                        val n = t.write(item.data, off, minOf(item.data.size - off, 4096))
+                        if (n <= 0) break
+                        off += n
+                    }
+                }
+                is Drained -> {
+                    // write() blocks while the track's buffer is full, so at most one buffer is
+                    // still unplayed here: wait that long, then report.
+                    val ms = synchronized(lock) {
+                        track?.let { it.bufferSizeInFrames * 1000L / trackRate } ?: 0L
+                    }
+                    Thread.sleep(ms + 100)
+                    if (gen == generation) item.callback()
+                }
             }
         }
     }, "speaker").apply { start() }
 
     fun enqueue(pcm: ByteArray, rate: Int) {
-        if (pcm.isNotEmpty()) queue.offer(pcm to rate)
+        if (pcm.isNotEmpty()) queue.offer(Pcm(pcm, rate))
+    }
+
+    fun afterDrain(callback: () -> Unit) {
+        queue.offer(Drained(callback))
     }
 
     fun flush() {
@@ -103,7 +125,6 @@ class Speaker {
             track?.let { it.pause(); it.flush(); it.play() }
         }
     }
-
     private fun trackFor(rate: Int): AudioTrack {
         track?.let { if (trackRate == rate) return it }
         track?.release()

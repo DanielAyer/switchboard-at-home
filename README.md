@@ -1,12 +1,12 @@
 # switchboard-at-home (SaH)
 
-SaH routes speech and text between people and agents on a [Zenoh](https://zenoh.io) router. It holds the sessions, the button state machine and the Zenoh plumbing; a separate **speech backend** does the conversion. The default backend is [stt-tts](https://github.com/DanielAyer/stt-tts), which is now a plain call/response converter with no Zenoh in it.
+SaH routes speech and text between people and agents on a [Zenoh](https://zenoh.io) router. It holds the directory, the message queue and the Zenoh plumbing; a separate **speech backend** does the conversion. The default backend is [stt-tts](https://github.com/DanielAyer/stt-tts), which is now a plain call/response converter with no Zenoh in it.
 
 ```
 apps (agents, phone)  ──Zenoh──  switchboard-at-home  ──function calls──  speech backend (stt-tts)
 ```
 
-Today SaH runs the doublet service that used to be `stt-tts serve`. The design for where it is going (directory, call-by-name routing, reply queue) is in the design doc.
+SaH runs the trunk described below. The design for where it is going (call-by-name routing, reply queue) is in the design doc.
 
 ## Install
 
@@ -24,13 +24,13 @@ sah backend             # check that the speech backend loads
 ## Run
 
 ```bash
-sah serve                                  # the voice service; needs a router
-sah doublets                               # list open doublets
+sah serve                                  # the trunk hub; needs a router
+sah directory                              # list registered apps
 sah test-app --name echo                   # a stand-in agent: replies "You said: ..."
-sah test-terminal clip.wav --doublet echo -o reply.wav
+sah test-terminal clip.wav --to echo -o reply.wav
 ```
 
-`test-terminal` presses the button, streams the WAV in real time, presses again, saves the spoken reply, and prints the transcript and the time from releasing the button to the first reply audio. If the doublet you name isn't open, it lists the ones that are.
+`test-terminal` registers as an audio app, streams the WAV to the app you name in real time, saves the spoken reply, and prints the transcript and the reply text. If no app has that name, it lists the ones that are registered.
 
 ## Speech backend
 
@@ -54,50 +54,43 @@ A backend is built as `Class(options)` with the `[backend]` table, so it can rea
 | `zenoh.connect` | `tcp/localhost:7447` | router endpoints |
 | `zenoh.tls.*` | off | mutual TLS: `root_ca`, `cert`, `key`; endpoints become `tls/host:port` |
 | `service.prefix` | `sah` | root of every key below |
-| `service.naming` | `readable` | `readable` (`echo/1`) or `opaque` (random UUID) doublet ids |
-| `service.app_grace_s` | `30` | close a doublet if its app hasn't shown up within this long |
-| `control.after_reply` | `idle` | after a reply plays: `idle` or `listening` |
-| `output.buffer_ms` | `300` | lead kept on the terminal when pacing audio out |
+| `service.app_grace_s` | `30` | forget a registration whose app hasn't come online within this long |
+| `trunk.turn_timeout_s` | `10` | send an audio turn that never got its end frame after this many quiet seconds |
 
 `sah config show | get KEY | set KEY VALUE | path`.
 
-## Doublet service
+## Trunk
 
-Any app (an LLM bridge, a script) asks the service for a **doublet**: a private pair of streams, text on the app's side and audio on the terminal's side. A terminal (the phone app now, a standalone device later) lists the open doublets, picks one, and attaches its mic and speaker. The service runs the button state machine and calls the backend for speech to text and text to speech.
+Every app (a phone, an agent, a script) registers once with a name and the format it speaks, `audio` or `text`, then talks to any other registered app. SaH sits in the middle of every message: it collects each sender's frames into whole turns, queues them, and one worker converts each turn to the receiver's format with the speech backend and publishes it, chunk by chunk as it is made. Turns are handled first in, first out.
 
-**Locked to publish, open to listen.** Only the app that registered a doublet can send it text to speak, and only one terminal at a time can attach and send audio or presses. Anyone on the router can listen. Each publish carries the sender's token (from registration or attach) in its Zenoh attachment; anything without the right token is ignored. Tokens are not encrypted on the wire: use TLS on the router and keep it off the internet.
+`<root>` is `<service.prefix>/stt-tts`, so `sah/stt-tts` by default.
 
-**Lifetimes.** The app and the terminal each hold a Zenoh liveliness token. If the app goes away the service closes the doublet; if the terminal goes away the lock is released.
-
-### Keys
-
-`<p>` is `service.prefix`; `<id>` is the doublet id the service assigns (`<app>/<n>` by default, a UUID with `service.naming = "opaque"`). App names are cleaned to a key-safe slug. Clients always use the key names returned by `register` and `doublets`, never build them.
-
-| Key | Kind | Who writes | Payload |
+| Key | Kind | Who writes | What |
 | --- | --- | --- | --- |
-| `<p>/register` | query | app | `{"name": "..."}` → id, `app_token`, the doublet's keys and formats |
-| `<p>/doublets` | query | anyone | open doublets: id, name, state, whether a terminal holds it |
-| `<p>/<id>/attach` | query | terminal | `{"terminal": "name"}` → `terminal_token`, or refused with `held_by` |
-| `<p>/<id>/detach` | query | terminal | `{"terminal_token": "..."}` |
-| `<p>/<id>/control` | pub | terminal | `{"op": "press"}` |
-| `<p>/<id>/audio/in` | pub | terminal | 16 kHz mono 16-bit PCM, `audio/L16;rate=16000` |
-| `<p>/<id>/text/out` | pub | service | `{"text", "doublet", "terminal", "t"}` when you finish speaking |
-| `<p>/<id>/text/in` | pub | app | UTF-8 text to speak |
-| `<p>/<id>/audio/out` | pub | service | PCM at the backend's rate, `audio/L16;rate=24000`, paced in real time |
-| `<p>/<id>/events` | pub | service | `listening`, `partial`, `thinking`, `speaking`, `interrupted` (with `spoken_text`), `playback_done`, `idle`, `reply_cancelled`, `reply_dropped`, `closed` |
-| `<p>/live/<id>/app`, `.../term` | liveliness | app, terminal | presence |
+| `<root>/register` | query | app | `{"name", "format", "kind"?}` → `ok`, keys, audio rates; or `ok: false` with a `reason` |
+| `<root>/directory` | query | anyone | registered apps: name, format, kind (`user` for audio, `agent` for text by default) |
+| `<root>/<app>/live` | liveliness | app | presence; when it goes, SaH forgets the app |
+| `<root>/<app>/publisher` | pub | app | everything the app sends, in its own format |
+| `<root>/<sender>/<receiver>` | pub | SaH | the sender's messages, in the receiver's format |
+| `<root>/stt-tts/<app>` | pub | SaH | notices (JSON): `queued`, `transcribed` (with `text`), `delivered`, `error` (with `reason`) |
 
-A terminal should drop any buffered audio when it gets `interrupted`. The registration reply has a `server_public_key` field, `null` for now, reserved for end-to-end encryption.
+An app needs one subscription, `<root>/*/<self>`; the second-to-last key segment is the sender.
+
+**Metadata** rides in each put's Zenoh attachment as JSON: `from`, `to`, `format`, `turn`, `seq`, `end`, plus `rate` on audio and `text` on the first audio chunk of each spoken sentence. Payloads are only PCM (16-bit mono; 16 kHz into SaH) or UTF-8 text. Every message ends with a frame marked `end: true`; SaH's own messages end with an empty one. An audio turn that never gets its end frame is sent as it stands after `trunk.turn_timeout_s` quiet seconds.
+
+**Names** are an allow-list: 1–32 characters of lowercase `a–z`, `0–9` and `-`. Reserved: `stt-tts`, `publisher`, `live`, `register`, `directory`, `subscribe`. A name already online is refused.
+
+**Not secured yet.** SaH ignores a message whose `from` differs from its publisher key, but anyone on the router can listen to or publish anything. Keep the router off the internet and use TLS.
 
 ## Phone terminal (Android)
 
-`android/` is a Kotlin app that lists doublets, attaches, and drives the one button with the phone's mic and speaker. Open it in Android Studio and run it on an Android 11+ phone; see [android/README.md](android/README.md). Its default prefix is `sah`.
+`android/` is a Kotlin app that registers as an audio app, lists the directory, and talks to the app you pick with the phone's mic and speaker. Open it in Android Studio and run it on an Android 11+ phone; see [android/README.md](android/README.md). Its default prefix is `sah`.
 
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests                                # stub backend; service tests need eclipse-zenoh
+python3 -m unittest discover -s tests                                # stub backend; hub tests need eclipse-zenoh
 STT_TTS_PATH=../stt-tts python3 -m unittest discover -s tests        # also test the stt-tts backend
 ```
 
-The service tests start a private Zenoh router on a loopback port, so they need no external router.
+The hub tests start a private Zenoh router on a loopback port, so they need no external router.

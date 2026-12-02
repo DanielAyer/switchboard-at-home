@@ -68,11 +68,11 @@ class ConfigTest(unittest.TestCase):
             path = Path(tmp) / "c.toml"
             cfg = config.defaults()
             config.set_value(cfg, "zenoh.connect", "tcp/10.0.0.5:7447")
-            config.set_value(cfg, "output.buffer_ms", "200")
+            config.set_value(cfg, "trunk.turn_timeout_s", "5")
             config.save(cfg, path)
             back = config.load(path)
             self.assertEqual(back["zenoh"]["connect"], ["tcp/10.0.0.5:7447"])
-            self.assertEqual(back["output"]["buffer_ms"], 200)
+            self.assertEqual(back["trunk"]["turn_timeout_s"], 5)
             self.assertEqual(back["service"]["prefix"], "sah")
 
 

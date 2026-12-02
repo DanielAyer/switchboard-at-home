@@ -1,9 +1,10 @@
 """switchboard-at-home (sah): routes speech and text between people and agents on Zenoh.
 
-    sah serve                         run the doublet voice service
-    sah doublets                      list open doublets
-    sah test-app [--name echo]        an app that answers "You said: ..."
-    sah test-terminal clip.wav        speak a WAV into a doublet, save the reply
+    sah serve                         run the trunk hub (SaH in the middle of every message)
+    sah directory                     list registered apps
+    sah test-app [--name echo]        a text app that answers "You said: ..."
+    sah test-terminal clip.wav --to echo
+                                      an audio app: speak a WAV to an app, save the reply
     sah backend                       show which speech backend is configured, and load it
     sah config show|get|set|path      read or change settings
 """
@@ -21,16 +22,17 @@ from . import __version__, config
 
 
 def cmd_serve(cfg, args) -> int:
-    """Run the doublet voice service on Zenoh until Ctrl-C."""
+    """Run the trunk hub on Zenoh until Ctrl-C."""
     import signal
     import threading
 
-    from .service import VoiceService
+    from . import protocol
+    from .hub import Hub
 
     logging.getLogger("switchboard_at_home").setLevel(logging.INFO)
-    service = VoiceService(cfg)
-    print(f"sah serving on Zenoh ({', '.join(cfg['zenoh']['connect'])}), prefix "
-          f"'{cfg['service']['prefix']}'. Backend: {cfg['backend']['class']} "
+    service = Hub(cfg)
+    print(f"sah serving on Zenoh ({', '.join(cfg['zenoh']['connect'])}), keys under "
+          f"'{protocol.root(cfg['service']['prefix'])}/'. Backend: {cfg['backend']['class']} "
           f"(audio out {service.backend.output_rate} Hz). Ctrl-C to stop.", flush=True)
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
@@ -42,20 +44,19 @@ def cmd_serve(cfg, args) -> int:
     return 0
 
 
-def cmd_doublets(cfg, args) -> int:
-    from .client import list_doublets
+def cmd_directory(cfg, args) -> int:
+    from .client import directory
     from .zenoh_session import open_session
 
     session = open_session(cfg)
     try:
-        found = list_doublets(session, cfg["service"]["prefix"])
+        found = directory(session, cfg["service"]["prefix"])
     finally:
         session.close()
     if not found:
-        print("No open doublets.")
-    for d in found:
-        holder = d["terminal"] or "free"
-        print(f"{d['id']:<16} {d['name']:<20} {d['state']:<10} terminal: {holder}")
+        print("No registered apps.")
+    for a in found:
+        print(f"{a['name']:<24} {a['format']:<6} {a['kind']}")
     return 0
 
 
@@ -66,7 +67,7 @@ def cmd_test_app(cfg, args) -> int:
 
 def cmd_test_terminal(cfg, args) -> int:
     from .client import run_test_terminal
-    return run_test_terminal(cfg, args.file, doublet_name=args.doublet, out_path=args.output)
+    return run_test_terminal(cfg, args.file, to=args.to, name=args.name, out_path=args.output)
 
 
 def cmd_backend(cfg, args) -> int:
@@ -104,14 +105,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-v", "--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("serve", help="run the doublet voice service on Zenoh").set_defaults(func=cmd_serve)
-    sub.add_parser("doublets", help="list open doublets").set_defaults(func=cmd_doublets)
-    p = sub.add_parser("test-app", help="test app: answers 'You said: ...'")
+    sub.add_parser("serve", help="run the trunk hub on Zenoh").set_defaults(func=cmd_serve)
+    sub.add_parser("directory", help="list registered apps").set_defaults(func=cmd_directory)
+    p = sub.add_parser("test-app", help="text app: answers 'You said: ...'")
     p.add_argument("--name", default="echo")
     p.set_defaults(func=cmd_test_app)
-    p = sub.add_parser("test-terminal", help="test terminal: speak a WAV into a doublet")
+    p = sub.add_parser("test-terminal", help="audio app: speak a WAV to an app, save the reply")
     p.add_argument("file")
-    p.add_argument("--doublet", help="doublet name or id (default: the first free one)")
+    p.add_argument("--to", default="echo", help="the app to speak to (default: echo)")
+    p.add_argument("--name", default="test-terminal", help="this app's name on the trunk")
     p.add_argument("-o", "--output", default="reply.wav")
     p.set_defaults(func=cmd_test_terminal)
     sub.add_parser("backend", help="show and load the speech backend").set_defaults(func=cmd_backend)

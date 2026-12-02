@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -35,9 +36,6 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -67,22 +65,19 @@ class MainActivity : ComponentActivity() {
 private fun App(vm: TerminalViewModel) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    var pending by remember { mutableStateOf<Doublet?>(null) }
     val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-        val d = pending
-        pending = null
-        if (ok && d != null) vm.attach(d)
+        if (ok) vm.toggle()
     }
-    fun attach(d: Doublet) {
+    fun toggle() {
         val has = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
-        if (has) vm.attach(d) else { pending = d; askMic.launch(Manifest.permission.RECORD_AUDIO) }
+        if (has || ui.phase != Phase.OFF) vm.toggle() else askMic.launch(Manifest.permission.RECORD_AUDIO)
     }
 
-    // Keep the screen on while attached, so the terminal stays live.
+    // Keep the screen on during a session, so the app stays live.
     val view = LocalView.current
-    DisposableEffect(ui.attached) {
-        view.keepScreenOn = ui.attached != null
+    DisposableEffect(ui.phase) {
+        view.keepScreenOn = ui.phase != Phase.OFF
         onDispose { view.keepScreenOn = false }
     }
 
@@ -96,12 +91,13 @@ private fun App(vm: TerminalViewModel) {
                 }
             }
         }
-        when {
-            !ui.connected -> { ConnectScreen(ui, vm); Spacer(Modifier.weight(1f)) }
-            ui.attached == null -> DoubletList(ui, vm, ::attach)
-            else -> TalkScreen(ui, vm, Modifier.weight(1f))
+        if (!ui.connected) {
+            ConnectScreen(ui, vm)
+            Spacer(Modifier.weight(1f))
+            EventLog(ui.log, Modifier.fillMaxWidth().height(140.dp))
+        } else {
+            TalkScreen(ui, vm, ::toggle)
         }
-        if (ui.attached == null) EventLog(ui.log, Modifier.fillMaxWidth().height(140.dp))
     }
 }
 
@@ -111,72 +107,66 @@ private fun ConnectScreen(ui: UiState, vm: TerminalViewModel) {
     OutlinedTextField(ui.endpoint, vm::setEndpoint, Modifier.fillMaxWidth(),
         label = { Text("Zenoh router (e.g. tcp/192.168.1.20:7447)") }, singleLine = true)
     OutlinedTextField(ui.prefix, vm::setPrefix, Modifier.fillMaxWidth(),
-        label = { Text("Service prefix") }, singleLine = true)
+        label = { Text("Prefix") }, singleLine = true)
+    OutlinedTextField(ui.name, vm::setName, Modifier.fillMaxWidth(),
+        label = { Text("This phone's name (a-z, 0-9, -)") }, singleLine = true)
     Button(onClick = vm::connect, enabled = !ui.busy, modifier = Modifier.fillMaxWidth()) {
         Text(if (ui.busy) "Connecting…" else "Connect")
     }
 }
 
 @Composable
-private fun ColumnScope.DoubletList(ui: UiState, vm: TerminalViewModel, attach: (Doublet) -> Unit) {
+private fun ColumnScope.TalkScreen(ui: UiState, vm: TerminalViewModel, toggle: () -> Unit) {
+    val idle = ui.phase == Phase.OFF
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Doublets", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
-        OutlinedButton(onClick = vm::refresh, enabled = !ui.busy) { Text("Refresh") }
+        Text(ui.name, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+        OutlinedButton(onClick = vm::refresh, enabled = idle && !ui.busy) { Text("Refresh") }
         Spacer(Modifier.size(8.dp))
         OutlinedButton(onClick = vm::disconnect) { Text("Disconnect") }
     }
-    if (ui.doublets.isEmpty()) {
-        Text("No open doublets. Start an app on the server, e.g. `sah test-app`.")
-    }
-    LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(ui.doublets, key = { it.id }) { d ->
-            Card(Modifier.fillMaxWidth()) {
-                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(d.id, style = MaterialTheme.typography.titleMedium)
-                        Text("${d.name} · ${d.state}" + (d.terminal?.let { " · in use by $it" } ?: ""),
-                            style = MaterialTheme.typography.bodySmall)
-                    }
-                    Button(onClick = { attach(d) }, enabled = d.terminal == null && !ui.busy) {
-                        Text("Attach")
-                    }
-                }
+    Text("Talk to", style = MaterialTheme.typography.labelLarge)
+    if (ui.apps.isEmpty()) Text("No other apps registered. Start one, e.g. `sah test-app`, then Refresh.")
+    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 160.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        items(ui.apps, key = { it.name }) { a ->
+            val picked = a.name == ui.destination
+            OutlinedButton(onClick = { vm.setDestination(a.name) }, enabled = idle,
+                modifier = Modifier.fillMaxWidth(),
+                colors = if (picked) ButtonDefaults.outlinedButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer) else ButtonDefaults.outlinedButtonColors()) {
+                Text("${a.name}  ·  ${a.kind}", Modifier.weight(1f))
             }
         }
     }
+    if (ui.transcript.isNotBlank()) Text("You: ${ui.transcript}", Modifier.fillMaxWidth())
+    if (ui.reply.isNotBlank()) Text(ui.reply, Modifier.fillMaxWidth())
+    Spacer(Modifier.weight(1f))
+    val (label, color) = when (ui.phase) {
+        Phase.OFF -> "Tap to start" to Color(0xFF1565C0)
+        Phase.LISTENING -> "Listening" to Color(0xFFC62828)
+        Phase.TALKING -> "Hearing you" to Color(0xFFE65100)
+        Phase.WAITING -> "Waiting for reply" to Color(0xFF6A1B9A)
+        Phase.PLAYING -> "Playing reply" to Color(0xFF2E7D32)
+    }
+    Button(onClick = toggle, shape = CircleShape, enabled = !idle || ui.destination != null,
+        colors = ButtonDefaults.buttonColors(containerColor = color),
+        modifier = Modifier.size(220.dp).align(Alignment.CenterHorizontally)) {
+        Text(if (idle) label else "$label\ntap to stop", fontSize = 20.sp,
+            textAlign = TextAlign.Center, color = Color.White)
+    }
+    Spacer(Modifier.weight(1f))
+    Stepper("Mic level ${ui.level} · threshold", ui.threshold, 50) { vm.setThreshold(it.coerceIn(50, 5000)) }
+    Stepper("Silence ends turn (ms)", ui.silenceMs, 100) { vm.setSilenceMs(it.coerceIn(300, 5000)) }
+    EventLog(ui.log, Modifier.fillMaxWidth().height(110.dp))
 }
 
 @Composable
-private fun TalkScreen(ui: UiState, vm: TerminalViewModel, modifier: Modifier) {
-    val d = ui.attached ?: return
+private fun Stepper(label: String, value: Int, step: Int, set: (Int) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(d.id, style = MaterialTheme.typography.titleLarge)
-            Text(d.name, style = MaterialTheme.typography.bodySmall)
-        }
-        OutlinedButton(onClick = vm::detach) { Text("Detach") }
-    }
-    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (ui.transcript.isNotBlank() || ui.partial.isNotBlank()) {
-            Text("You: " + ui.partial.ifBlank { ui.transcript }, Modifier.fillMaxWidth(),
-                color = if (ui.partial.isNotBlank()) Color.Gray else Color.Unspecified)
-        }
-        if (ui.reply.isNotBlank()) Text("Reply: ${ui.reply}", Modifier.fillMaxWidth())
-        Spacer(Modifier.weight(1f))
-        val (label, color) = when (ui.state) {
-            "listening" -> "Listening\ntap to send" to Color(0xFFC62828)
-            "thinking" -> "Thinking…\ntap to cancel" to Color(0xFF6A1B9A)
-            "speaking" -> "Speaking\ntap to interrupt" to Color(0xFF2E7D32)
-            else -> "Tap to talk" to Color(0xFF1565C0)
-        }
-        Button(onClick = vm::press, shape = CircleShape,
-            colors = ButtonDefaults.buttonColors(containerColor = color),
-            modifier = Modifier.size(240.dp)) {
-            Text(label, fontSize = 22.sp, textAlign = TextAlign.Center, color = Color.White)
-        }
-        Spacer(Modifier.weight(1f))
-        EventLog(ui.log, Modifier.fillMaxWidth().height(120.dp))
+        Text("$label: $value", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+        OutlinedButton(onClick = { set(value - step) }) { Text("−") }
+        Spacer(Modifier.size(4.dp))
+        OutlinedButton(onClick = { set(value + step) }) { Text("+") }
     }
 }
 

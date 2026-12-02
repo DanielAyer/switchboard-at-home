@@ -22,20 +22,14 @@ DEFAULTS: dict[str, Any] = {
         "class": "switchboard_at_home.backends.stt_tts:SttTtsBackend",
     },
     "service": {
-        # Key prefix for everything SaH publishes (see protocol.py)
+        # Key prefix: every trunk key starts with <prefix>/stt-tts (see protocol.py)
         "prefix": "sah",
-        # Doublet ids: "readable" = <app>/<n> (e.g. echo/1), "opaque" = random UUID
-        "naming": "readable",
-        # Seconds a new doublet waits for its app's liveliness token before closing
+        # Seconds a registered app has to declare its liveliness token
         "app_grace_s": 30,
     },
-    "control": {
-        # After a reply finishes playing: "idle" or "listening"
-        "after_reply": "idle",
-    },
-    "output": {
-        # Audio is sent paced to real time with this much lead (ms)
-        "buffer_ms": 300,
+    "trunk": {
+        # An audio turn with no end marker is sent as it stands after this many quiet seconds
+        "turn_timeout_s": 10,
     },
     "zenoh": {
         "mode": "client",

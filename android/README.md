@@ -1,46 +1,54 @@
 # SaH terminal (Android)
 
-A phone terminal for the switchboard-at-home doublet service: list doublets, attach to one, and talk with one button.
-Kotlin + Jetpack Compose, Zenoh via `org.eclipse.zenoh:zenoh-kotlin-android:1.10.1` (same 1.10 line as zenohd 1.10.2).
+A test jig for the switchboard-at-home trunk. The phone registers as an audio app, lists the other registered apps, and lets you talk to one with a single button. Built with Kotlin and Jetpack Compose. Zenoh comes from `org.eclipse.zenoh:zenoh-kotlin-android:1.10.1`, which is on the same 1.10 line as zenohd 1.10.2.
 
 ## Build and install
 
-Needs Android Studio (JDK 17 bundled) and a phone on **Android 11+** (zenoh-kotlin requires API 30).
+You need Android Studio (it bundles JDK 17) and a phone on **Android 11 or later**, because zenoh-kotlin requires API 30.
 
-1. Android Studio → **Open** → this `android/` folder. Let Gradle sync (it downloads Gradle 8.10.2, AGP, Zenoh).
-2. Enable USB debugging on the phone, plug it in, press **Run**.
-
-Command line instead: `cd android && ./gradlew installDebug` (needs `ANDROID_HOME` or `local.properties` with `sdk.dir=`).
+1. In Android Studio, choose **Open** and pick this `android/` folder. Let Gradle sync.
+2. Turn on USB debugging on the phone, plug it in, and press **Run**.
 
 ## Use
 
-1. On nidavellir: `sah serve` running, plus an app, e.g. `sah test-app --name echo`.
-2. In the app: enter the router endpoint, e.g. `tcp/192.168.1.20:7447` (use the server's IP if the
-   hostname doesn't resolve on the phone), keep prefix `sah`, **Connect**.
-3. Pick a doublet → **Attach** (grants mic permission the first time).
-4. The big button follows the server's state:
-   Idle *tap to talk* → Listening *tap to send* → Thinking *tap to cancel* → Speaking *tap to interrupt*.
+1. On the server, `sah serve` must be running, plus at least one other app, for example `sah test-app --name echo`.
+2. In the app, enter:
+   - the router endpoint by IP, for example `tcp/192.168.1.20:7447`
+   - the prefix `sah`
+   - a name for this phone: lowercase `a–z`, `0–9` and `-`
+   
+   Then tap **Connect**. The app saves this setup only after it registers and loads the directory successfully.
+3. Pick who to talk to from the list. Use **Refresh** if an app started after you connected.
+4. Tap the big button to open a session. Tap it again to close the session, whatever it's doing.
 
-The mic only runs while the doublet is Listening (half-duplex). The phone's `VOICE_COMMUNICATION` input
-gives you the built-in echo canceller and noise suppressor for free. The screen stays on while attached.
+A session runs in a loop:
+
+| Phase | What happens |
+|---|---|
+| Listening | The mic is open and waiting for speech. Speech starts when the mic level crosses the threshold. |
+| Hearing you | Frames stream to SaH, with 300 ms of pre-roll. The turn ends after the silence setting (1.2 s by default), or at 30 s. |
+| Waiting for reply | The mic is closed. If nothing comes back within 30 s, or SaH reports that it heard nothing, the app goes back to Listening. |
+| Playing reply | The reply plays in the sender's voice. When it finishes, the mic reopens and the app is Listening again. |
+
+The mic level is shown next to the threshold setting. Set the threshold above the level you see while you're quiet and below the level while you talk. Both settings are remembered.
+
+The mic uses `VOICE_COMMUNICATION`, so the phone's echo canceller and noise suppressor are on. The screen stays on during a session.
 
 ## How it maps to the protocol
 
 | Step | Code |
 |---|---|
-| list `<p>/doublets` | `TerminalViewModel.loadDoublets` |
-| subscribe events, audio_out, text_out (+ text_in for the reply text) | `Terminal` init |
-| query `keys.attach` → `terminal_token`, `audio_out` rate | `Terminal` init |
-| liveliness token on `keys.live_term` | `Terminal` init |
-| `{"op":"press"}` on `keys.control`, token in attachment | `Terminal.press` |
-| 640-byte frames on `keys.audio_in`, encoding `audio/L16;rate=16000` | `Mic` → `Terminal.sendAudio` |
-| flush playback on `interrupted` / `reply_cancelled` | `TerminalViewModel.onEvent` → `Speaker.flush` |
-| query `keys.detach` | `Terminal.detach` |
+| query `<root>/register` with `{"name", "format": "audio", "kind": "user"}` | `Trunk` init |
+| liveliness token on `keys.live`; subscribe to `keys.inbox` (`<root>/*/<name>`) | `Trunk` init |
+| query `<root>/directory` | `Trunk.directory` |
+| 640-byte frames on `keys.publisher`, metadata in the attachment, `end: true` on the last frame | `TerminalViewModel.onFrame` → `Trunk.sendFrame` |
+| reply audio, with `text` on each sentence's first chunk, and the end frame | `Trunk.onSample` → `Speaker` |
+| SaH notices (`transcribed`, `delivered`, `error`) from sender `stt-tts` | `TerminalViewModel.onNotice` |
 
-Same order as `Terminal` in `switchboard_at_home/client.py`. Key names always come from the server.
+The steps run in the same order as `TrunkApp` in `switchboard_at_home/client.py`.
 
 ## Not yet
 
-- Physical button (the press path is one call, `TerminalViewModel.press()`, ready to wire).
-- Running in the background (would need a foreground service of type `microphone`).
-- TLS to the router, and the planned end-to-end encryption.
+- Input bindings and learn mode. Only tap → toggle session exists today.
+- Background mode: a media session plus a foreground service of type `microphone`.
+- An SQLite cache, TLS to the router, and end-to-end encryption.
