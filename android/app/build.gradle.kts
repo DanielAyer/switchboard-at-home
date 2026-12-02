@@ -41,7 +41,7 @@ android {
 
 dependencies {
     // Zenoh 1.10.x, same release line as zenohd 1.10.2 on nidavellir.
-    implementation("org.eclipse.zenoh:zenoh-kotlin-android:1.10.1")
+    implementation("org.eclipse.zenoh:zenoh-kotlin-android:1.9.0")
 
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)
