@@ -1,6 +1,8 @@
 # SaH terminal (Android)
 
-A test jig for the switchboard-at-home trunk. The phone registers as an audio app, lists the other registered apps, and lets you talk to one with a single button. Built with Kotlin and Jetpack Compose. Zenoh comes from `org.eclipse.zenoh:zenoh-kotlin-android:1.10.1`, which is on the same 1.10 line as zenohd 1.10.2.
+A test jig for the switchboard-at-home trunk. The phone registers as an audio app, lists the other registered apps, and lets you talk to one with a single button. Built with Kotlin and Jetpack Compose. Zenoh comes from `org.eclipse.zenoh:zenoh-kotlin-android:1.9.0`, which talks to zenohd 1.10.2 fine.
+
+**Why 1.9.0:** 1.10.1 switched to a new native layer (`libzenoh_flat_jni.so`) that crashes on Android as soon as a message arrives. Its native threads look up `io.zenoh.jni.pubsub.EntityGlobalId` and can't see the app's classes. Check for a fixed 1.10.x release before moving up. On phones with 16 KB memory pages, Android warns that 1.9.0's `libzenoh_jni.so` isn't 16 KB aligned. It still runs, but the Play Store would reject it.
 
 ## Build and install
 
@@ -43,7 +45,7 @@ The mic uses `VOICE_COMMUNICATION`, so the phone's echo canceller and noise supp
 | query `<root>/directory` | `Trunk.directory` |
 | 640-byte frames on `keys.publisher`, metadata in the attachment, `end: true` on the last frame | `TerminalViewModel.onFrame` → `Trunk.sendFrame` |
 | reply audio, with `text` on each sentence's first chunk, and the end frame | `Trunk.onSample` → `Speaker` |
-| SaH notices (`transcribed`, `delivered`, `error`) from sender `stt-tts` | `TerminalViewModel.onNotice` |
+| SaH notices (`transcribed`, `delivered`, `error`, `shutdown`) from sender `stt-tts` | `TerminalViewModel.onNotice` |
 
 The steps run in the same order as `TrunkApp` in `switchboard_at_home/client.py`.
 

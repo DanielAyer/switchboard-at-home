@@ -244,6 +244,11 @@ class TerminalViewModel(app: Application) : AndroidViewModel(app) {
                 if (phase == Phase.WAITING) viewModelScope.launch(Dispatchers.IO) { waitJob?.cancel(); listen() }
             }
             "delivered" -> log("delivered to ${n.optString("to")}")
+            "shutdown" -> {
+                log("SaH is shutting down")
+                disconnect()
+                _ui.update { it.copy(error = "SaH shut down. Connect again once the server is back.") }
+            }
         }
     }
 

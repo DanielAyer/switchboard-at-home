@@ -32,6 +32,17 @@ sah test-terminal clip.wav --to echo -o reply.wav
 
 `test-terminal` registers as an audio app, streams the WAV to the app you name in real time, saves the spoken reply, and prints the transcript and the reply text. If no app has that name, it lists the ones that are registered.
 
+## Run at boot
+
+```bash
+./install.sh --service           # once; needs sudo. Run plain ./install.sh after later git pulls
+journalctl -u sah -f             # follow the hub's log
+sudo systemctl restart sah       # after updating; status / stop work the same way
+./install.sh --remove-service    # take it out again
+```
+
+This writes `/etc/systemd/system/sah.service`. It runs `sah serve` as your user, after `zenohd.service`, and restarts it if it crashes. The filesystem is read-only to it except `~/.cache`. Only the hub starts; apps such as `sah test-app` start themselves. At shutdown systemd sends SIGTERM and SaH sends every registered app a `shutdown` notice before it closes. systemd stops SaH before zenohd, the reverse of the start order.
+
 ## Speech backend
 
 SaH asks the backend for exactly two things: a speech-to-text stream (`feed`, `partial`, `finalize`) and text-to-speech per sentence. The interface is `switchboard_at_home/backend.py`. Choose the backend in config:
@@ -72,7 +83,7 @@ Every app (a phone, an agent, a script) registers once with a name and the forma
 | `<root>/<app>/live` | liveliness | app | presence; when it goes, SaH forgets the app |
 | `<root>/<app>/publisher` | pub | app | everything the app sends, in its own format |
 | `<root>/<sender>/<receiver>` | pub | SaH | the sender's messages, in the receiver's format |
-| `<root>/stt-tts/<app>` | pub | SaH | notices (JSON): `queued`, `transcribed` (with `text`), `delivered`, `error` (with `reason`) |
+| `<root>/stt-tts/<app>` | pub | SaH | notices (JSON): `queued`, `transcribed` (with `text`), `delivered`, `error` (with `reason`), `shutdown` |
 
 An app needs one subscription, `<root>/*/<self>`; the second-to-last key segment is the sender.
 

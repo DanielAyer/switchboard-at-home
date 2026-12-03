@@ -165,5 +165,21 @@ class HubTest(unittest.TestCase):
         agent.close()
 
 
+    def test_shutdown_notice(self):
+        from switchboard_at_home.hub import Hub
+        cfg = config.defaults()
+        cfg["backend"]["class"] = "switchboard_at_home.backends.stub:StubBackend"
+        cfg["zenoh"]["connect"] = self.hub.cfg["zenoh"]["connect"]
+        cfg["service"]["prefix"] = "sah-test-2"
+        hub = Hub(cfg)
+        time.sleep(0.3)
+        from switchboard_at_home.client import TrunkApp
+        app = TrunkApp(self.session, "sah-test-2", "stayer", "audio")
+        time.sleep(0.3)
+        hub.close()
+        self.assertEqual(app.wait_notice("shutdown", timeout=5)["reason"], "SaH is shutting down")
+        app.close()
+
+
 if __name__ == "__main__":
     unittest.main()

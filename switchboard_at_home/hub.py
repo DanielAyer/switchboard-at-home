@@ -243,6 +243,12 @@ class Hub:
                          attachment=protocol.meta(protocol.HUB, app, "notice", "", 0, end=True))
 
     def close(self) -> None:
+        """Tell every registered app SaH is going away, then stop the worker and Zenoh."""
+        with self.lock:
+            names = list(self.apps)
+        for name in names:
+            self.notice(name, "shutdown", reason="SaH is shutting down")
+        log.info("shutting down; told %d app(s)", len(names))
         self._stop.set()
         self.queue.put(None)
         for t in self._threads:
