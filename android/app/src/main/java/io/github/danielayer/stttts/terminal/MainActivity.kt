@@ -156,7 +156,7 @@ private fun ColumnScope.TalkScreen(ui: UiState, vm: TerminalViewModel, toggle: (
     }
     Spacer(Modifier.weight(1f))
     Stepper("Mic level ${ui.level} · threshold", ui.threshold, 50) { vm.setThreshold(it.coerceIn(50, 5000)) }
-    Stepper("Silence ends turn (ms)", ui.silenceMs, 100) { vm.setSilenceMs(it.coerceIn(300, 5000)) }
+    Stepper("Silence ends turn (ms)", ui.silenceMs, 100) { vm.setSilenceMs(it.coerceIn(300, 10000)) }
     EventLog(ui.log, Modifier.fillMaxWidth().height(110.dp))
 }
 

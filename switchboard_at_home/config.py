@@ -30,6 +30,17 @@ DEFAULTS: dict[str, Any] = {
     "trunk": {
         # An audio turn with no end marker is sent as it stands after this many quiet seconds
         "turn_timeout_s": 10,
+        # Transcribe audio for text apps while it arrives (not only after the turn ends).
+        "live_stt": True,
+        # Said last, then a short pause, this word ends your turn at once and is dropped
+        # from the text. "" turns it off (turns then end on the app's silence timer).
+        "end_word": "process",
+        # A word right before the end word makes it plain text ("sic process").
+        "literal_words": ["sic"],
+        # How often the live transcript is checked for the end word.
+        "partial_ms": 300,
+        # A streamed text turn (sent in parts) ends if no part arrives for this long.
+        "stream_gap_s": 30,
     },
     "zenoh": {
         "mode": "client",

@@ -9,6 +9,20 @@ each turn to the receiver's format with the speech backend (stt-tts by default)
 and publishes the result, chunk by chunk as it is made, on the route key
 <root>/<sender>/<receiver>, ending with an empty end=true frame.
 
+Two things overlap with the speaker instead of waiting for them:
+
+  Live transcription. Audio for a text app is fed to its own speech-to-text
+  stream as it arrives (one listener thread per turn), so little is left to
+  transcribe when the turn ends. If [trunk].end_word ("process") is the last
+  word of the live transcript and stays last for one more check (a short pause),
+  the turn ends right there: the word is dropped, the sender gets an "ended"
+  notice, and the rest of that turn's audio is ignored. "sic process" keeps the
+  word as text.
+
+  Streamed replies. A text turn for an audio app that arrives in parts (seq 0,
+  1, ... and end=true on the last) is queued at its first part and spoken part
+  by part as the parts arrive, so playback starts after the first sentence.
+
 See protocol.py for keys and metadata.
 """
 
@@ -16,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -26,6 +41,8 @@ from .zenoh_session import open_session
 
 log = logging.getLogger("switchboard_at_home.hub")
 CHUNK_MS = 100
+END = object()           # closes a live turn's frame queue or a streamed turn's part queue
+CLOSED_KEEP_S = 120      # how long frames of a turn closed by the end word are ignored
 MAX_TURN_S = 60          # a longer audio turn is cut and sent as it stands
 
 
@@ -47,6 +64,9 @@ class Turn:
     parts: list = field(default_factory=list)
     size: int = 0
     last: float = field(default_factory=time.monotonic)
+    frames: queue.Queue | None = None     # live transcription: audio waiting for the listener
+    text: str | None = None               # live transcription: the finished transcript
+    incoming: queue.Queue | None = None   # streamed text: parts waiting to be spoken
 
 
 class Hub:
@@ -58,7 +78,14 @@ class Hub:
         self.backend = backend or backends.load(cfg)
         self.prefix = cfg["service"]["prefix"]
         self.grace_s = float(cfg["service"]["app_grace_s"])
-        self.turn_timeout_s = float(cfg["trunk"]["turn_timeout_s"])
+        trunk = cfg["trunk"]
+        self.turn_timeout_s = float(trunk["turn_timeout_s"])
+        self.live_stt = bool(trunk.get("live_stt", True))
+        self.end_word = str(trunk.get("end_word", "")).strip().lower()
+        self.literal = {w.lower() for w in trunk.get("literal_words", ["sic"])}
+        self.partial_s = float(trunk.get("partial_ms", 300)) / 1000
+        self.stream_gap_s = float(trunk.get("stream_gap_s", 30))
+        self.closed: dict[tuple[str, str], float] = {}
         self.session = open_session(cfg)
         self.lock = threading.Lock()
         self.apps: dict[str, App] = {}
@@ -139,11 +166,19 @@ class Hub:
                              if not a.live and wall - a.registered > self.grace_s]:
                     del self.apps[name]
                     log.info("dropped %s: never declared its liveliness token", name)
-                stale = [k for k, t in self.turns.items() if now - t.last > self.turn_timeout_s]
+                stale = [k for k, t in self.turns.items()
+                         if now - t.last > (self.stream_gap_s if t.incoming else self.turn_timeout_s)]
                 turns = [self.turns.pop(k) for k in stale]
+                for k in [k for k, at in self.closed.items() if now - at > CLOSED_KEEP_S]:
+                    del self.closed[k]
             for t in turns:
                 log.info("turn %s from %s timed out; sending what arrived", t.id, t.sender)
-                self.queue.put(t)
+                if t.frames is not None:
+                    t.frames.put(END)          # the listener finishes and queues it
+                elif t.incoming is not None:
+                    t.incoming.put(END)        # already queued; the worker stops waiting
+                else:
+                    self.queue.put(t)
 
     # --- intake: frames -> whole turns -> queue --------------------------------------
 
@@ -160,22 +195,116 @@ class Hub:
             return
         data = sample.payload.to_bytes()
         end = bool(m.get("end"))
+        key = (sender, turn_id)
+        start_listener = queue_now = False
         with self.lock:
-            t = self.turns.get((sender, turn_id))
+            if key in self.closed:             # ended by the end word: ignore the rest
+                if end:
+                    del self.closed[key]
+                return
+            t = self.turns.get(key)
             if t is None:
-                t = self.turns[(sender, turn_id)] = Turn(sender, str(to), fmt, turn_id)
+                t = self.turns[key] = Turn(sender, str(to), fmt, turn_id)
+                receiver = self.apps.get(str(to))
+                if fmt == "audio" and self.live_stt and receiver and receiver.format == "text":
+                    t.frames = queue.Queue()
+                    start_listener = True
+                elif fmt == "text" and not end and receiver and receiver.format == "audio":
+                    t.incoming = queue.Queue()
+                    queue_now = True           # speak each part as it comes
             if data:
-                t.parts.append(data)
                 t.size += len(data)
+                if t.frames is not None:
+                    t.frames.put(data)
+                elif t.incoming is not None:
+                    t.incoming.put(data)
+                else:
+                    t.parts.append(data)
             t.last = time.monotonic()
             too_long = fmt == "audio" and t.size >= MAX_TURN_S * protocol.AUDIO_IN_RATE * 2
-            if end or too_long:
-                del self.turns[(sender, turn_id)]
-            else:
-                t = None
-        if t is not None:
+            done = end or too_long
+            if done:
+                del self.turns[key]
+        if start_listener:
+            threading.Thread(target=self._listen, args=(t,), name=f"listen-{sender}",
+                             daemon=True).start()
+        if t.frames is not None:
+            if done:
+                t.frames.put(END)              # the listener finishes and queues it
+            return
+        if t.incoming is not None:
+            if queue_now:
+                self.queue.put(t)
+                self.notice(sender, "queued", turn=turn_id, position=self.queue.qsize())
+            if done:
+                t.incoming.put(END)
+            return
+        if done:
             self.queue.put(t)
             self.notice(sender, "queued", turn=turn_id, position=self.queue.qsize())
+
+    # --- live transcription and the end word -----------------------------------------
+
+    def _ends_with_cue(self, text: str) -> bool:
+        words = [w for w in (re.sub(r"[^\w']", "", x).lower() for x in text.split()) if w]
+        return bool(self.end_word and words and words[-1] == self.end_word
+                    and not (len(words) > 1 and words[-2] in self.literal))
+
+    def _clean(self, text: str, cued: bool) -> str:
+        """Drop the end word (if it ended the turn) and the marker in "sic <end word>"."""
+        if not self.end_word:
+            return text.strip()
+        word = re.escape(self.end_word)
+        if cued:
+            text = re.sub(rf"[\s,;:]*\b{word}\b[\s.!?,;:]*$", "", text, flags=re.I)
+        lit = "|".join(re.escape(w) for w in self.literal) or "(?!)"
+        text = re.sub(rf"\b(?:{lit})\s+({word})\b", r"\1", text, flags=re.I)
+        return text.strip()
+
+    def _listen(self, t: Turn) -> None:
+        """Feed one turn's audio to its own stream as it arrives; watch for the end word."""
+        stream = self.backend.open_stream()
+        cued, last_check, previous = False, 0.0, None
+        quiet_since = time.monotonic()
+        try:
+            while True:
+                try:
+                    item = t.frames.get(timeout=self.partial_s if self.end_word else 1.0)
+                except queue.Empty:
+                    item = None                            # a gap: still check the end word
+                    if time.monotonic() - quiet_since > self.turn_timeout_s + 5:
+                        break                              # the sweep normally ends it first
+                if item is END:
+                    break
+                if item is not None:
+                    stream.feed(item)
+                    quiet_since = time.monotonic()
+                now = time.monotonic()
+                if self.end_word and now - last_check >= self.partial_s:
+                    last_check = now
+                    partial = stream.partial()
+                    # The end word must be last *and* unchanged since the previous check,
+                    # i.e. followed by a short pause: "process this file" doesn't end the turn.
+                    if partial and partial == previous and self._ends_with_cue(partial):
+                        cued = True
+                        break
+                    previous = partial
+            text = stream.finalize()
+        except Exception as exc:  # noqa: BLE001
+            log.exception("live transcription of %s from %s failed", t.id, t.sender)
+            self.notice(t.sender, "error", turn=t.id, reason=f"transcription failed: {exc}")
+            return
+        finally:
+            stream.close()
+        if cued:
+            with self.lock:
+                self.turns.pop((t.sender, t.id), None)
+                self.closed[(t.sender, t.id)] = time.monotonic()
+            self.notice(t.sender, "ended", turn=t.id, reason="end word")
+            log.info("turn %s from %s ended by the end word", t.id, t.sender)
+        t.text = self._clean(text, cued)
+        self.queue.put(t)
+        self.notice(t.sender, "queued", turn=t.id, position=self.queue.qsize())
 
     # --- the worker: one whole turn at a time ----------------------------------------
 
@@ -209,6 +338,23 @@ class Hub:
 
     def convert(self, t: Turn, target: str):
         """Yield (payload, extra metadata) in the receiver's format."""
+        if t.text is not None:                             # transcribed live already
+            self.notice(t.sender, "transcribed", turn=t.id, text=t.text)
+            if t.text:
+                yield t.text.encode(), {}
+            return
+        if t.incoming is not None:                         # streamed text, part by part
+            rate = self.backend.output_rate
+            while True:
+                try:
+                    part = t.incoming.get(timeout=self.stream_gap_s)
+                except queue.Empty:
+                    log.info("streamed turn %s from %s stalled; ending it", t.id, t.sender)
+                    return
+                if part is END:
+                    return
+                for sentence in self.backend.sentences(part.decode("utf-8", "replace")):
+                    yield from self._chunks(self.backend.synthesize(sentence), rate, text=sentence)
         data = b"".join(t.parts)
         if t.format == "audio" and target == "text":
             self.stt.feed(data)

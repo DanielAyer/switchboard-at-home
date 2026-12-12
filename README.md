@@ -67,6 +67,11 @@ A backend is built as `Class(options)` with the `[backend]` table, so it can rea
 | `service.prefix` | `sah` | root of every key below |
 | `service.app_grace_s` | `30` | forget a registration whose app hasn't come online within this long |
 | `trunk.turn_timeout_s` | `10` | send an audio turn that never got its end frame after this many quiet seconds |
+| `trunk.live_stt` | `true` | transcribe audio for text apps while it arrives, not only after the turn ends |
+| `trunk.end_word` | `"process"` | said last, then a short pause, ends your turn at once; dropped from the text. `""` turns it off |
+| `trunk.literal_words` | `["sic"]` | a word right before the end word keeps it as text ("sic process") |
+| `trunk.partial_ms` | `300` | how often the live transcript is checked for the end word |
+| `trunk.stream_gap_s` | `30` | a streamed text turn ends if no part arrives for this long |
 
 `sah config show | get KEY | set KEY VALUE | path`.
 
@@ -92,6 +97,17 @@ An app needs one subscription, `<root>/*/<self>`; the second-to-last key segment
 **Names** are an allow-list: 1–32 characters of lowercase `a–z`, `0–9` and `-`. Reserved: `stt-tts`, `publisher`, `live`, `register`, `directory`, `subscribe`. A name already online is refused.
 
 **Not secured yet.** SaH ignores a message whose `from` differs from its publisher key, but anyone on the router can listen to or publish anything. Keep the router off the internet and use TLS.
+
+### Ending a turn, and streamed replies
+
+**Ending a turn with "process".** Audio sent to a text app is transcribed while you speak, each turn on its own stream. When "process" is the last word and stays last through one more check (a short pause), SaH ends the turn right away:
+- the word is dropped from the text;
+- the sender gets an `ended` notice;
+- anything else sent in that turn is ignored.
+
+"process this file" doesn't end a turn, because more words follow. "sic process" keeps the word as text. The phone's silence timer (5 s by default now) remains as a backstop.
+
+**Streamed replies.** A text app can send its reply to an audio app in parts: the same `turn`, `seq` 0, 1, …, and `end: true` on the last part. SaH queues the turn at its first part and speaks each part as it arrives, so you hear the first sentence while the rest is still being written. A reply sent as one message works as before.
 
 ## Phone terminal (Android)
 

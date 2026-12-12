@@ -53,7 +53,7 @@ class TerminalViewModel(app: Application) : AndroidViewModel(app) {
         endpoint = prefs.getString("endpoint", "tcp/")!!,
         prefix = prefs.getString("prefix", Protocol.DEFAULT_PREFIX)!!,
         name = prefs.getString("name", defaultName())!!,
-        silenceMs = prefs.getInt("silence_ms", 1200),
+        silenceMs = prefs.getInt("silence_ms", 5000),   // a backstop: say "process" to end a turn
         threshold = prefs.getInt("threshold", 500),
     ))
     val ui: StateFlow<UiState> = _ui
@@ -242,6 +242,14 @@ class TerminalViewModel(app: Application) : AndroidViewModel(app) {
             "error" -> {
                 log("SaH: ${n.optString("reason")}")
                 if (phase == Phase.WAITING) viewModelScope.launch(Dispatchers.IO) { waitJob?.cancel(); listen() }
+            }
+            "ended" -> {
+                // SaH heard the end word: this turn is closed. Stop sending, as after silence.
+                if (phase == Phase.TALKING && n.optString("turn") == turn) {
+                    setPhase(Phase.WAITING)
+                    viewModelScope.launch(Dispatchers.IO) { mic.stop() }   // closed until the reply plays
+                    startReplyTimer()
+                }
             }
             "delivered" -> log("delivered to ${n.optString("to")}")
             "shutdown" -> {
