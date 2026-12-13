@@ -103,7 +103,7 @@ private fun App(vm: TerminalViewModel) {
 
 @Composable
 private fun ConnectScreen(ui: UiState, vm: TerminalViewModel) {
-    Text("SaH terminal", style = MaterialTheme.typography.headlineSmall)
+    Text("Agents-At-Home (AAH)", style = MaterialTheme.typography.headlineSmall)
     OutlinedTextField(ui.endpoint, vm::setEndpoint, Modifier.fillMaxWidth(),
         label = { Text("Zenoh router (e.g. tcp/192.168.1.20:7447)") }, singleLine = true)
     OutlinedTextField(ui.prefix, vm::setPrefix, Modifier.fillMaxWidth(),

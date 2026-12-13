@@ -123,7 +123,7 @@ The recipient gets "… and then there was lunch last Sunday with Heather." Each
 
 **Streamed replies.** A text app can send its reply to an audio app in parts: the same `turn`, `seq` 0, 1, …, and `end: true` on the last part. SaH queues the turn at its first part and speaks each part as it arrives, so you hear the first sentence while the rest is still being written. A reply sent as one message works as before.
 
-## Phone terminal (Android)
+## Phone app: Agents-At-Home (AAH) (Android)
 
 `android/` is a Kotlin app that registers as an audio app, lists the directory, and talks to the app you pick with the phone's mic and speaker. Open it in Android Studio and run it on an Android 11+ phone; see [android/README.md](android/README.md). Its default prefix is `sah`.
 

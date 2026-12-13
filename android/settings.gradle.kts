@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "sah-terminal"
+rootProject.name = "aah-phone"
 include(":app")

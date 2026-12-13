@@ -1,4 +1,4 @@
-# SaH terminal (Android)
+# Agents-At-Home (AAH) phone app (Android)
 
 A test jig for the switchboard-at-home trunk. The phone registers as an audio app, lists the other registered apps, and lets you talk to one with a single button. Built with Kotlin and Jetpack Compose. Zenoh comes from `org.eclipse.zenoh:zenoh-kotlin-android:1.9.0`, which talks to zenohd 1.10.2 fine.
 
