@@ -13,11 +13,20 @@ Two things overlap with the speaker instead of waiting for them:
 
   Live transcription. Audio for a text app is fed to its own speech-to-text
   stream as it arrives (one listener thread per turn), so little is left to
-  transcribe when the turn ends. If [trunk].end_word ("process") is the last
-  word of the live transcript and stays last for one more check (a short pause),
-  the turn ends right there: the word is dropped, the sender gets an "ended"
-  notice, and the rest of that turn's audio is ignored. "sic process" keeps the
-  word as text.
+  transcribe when the turn ends. When the live transcript stops changing for
+  [trunk].end_silence_ms (2 s), the turn ends right there: the sender gets an
+  "ended" notice and the rest of that turn's audio is ignored. (An optional
+  end_word does the same when said last.)
+
+  Commands ("stems"). "computer <command>" in a turn is a command, not text
+  ("sic computer" keeps the word). "computer pause" parks what was said so far
+  and opens a new context, so you can talk to anyone; "computer resume" sends
+  the current context, closes it and continues the one before (its parked text
+  plus what follows). Contexts nest, per sender. Anything else after "computer"
+  pauses and asks what was meant. Parked contexts are dropped after
+  [trunk].stem_timeout_s. The receiver gets an empty message with stem=pause,
+  resume or drop (and stem_id) in its metadata at each step, in order, so a
+  router can keep its own context stack in step (simon does).
 
   Streamed replies. A text turn for an audio app that arrives in parts (seq 0,
   1, ... and end=true on the last) is queued at its first part and spoken part
@@ -33,6 +42,7 @@ import queue
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 
 from . import backend as backends
@@ -67,6 +77,45 @@ class Turn:
     frames: queue.Queue | None = None     # live transcription: audio waiting for the listener
     text: str | None = None               # live transcription: the finished transcript
     incoming: queue.Queue | None = None   # streamed text: parts waiting to be spoken
+    stem: dict | None = None              # a command signal for the receiver (no text)
+
+
+def _norm(word: str) -> str:
+    return re.sub(r"[^\w']", "", word).lower()
+
+
+def parse_commands(text: str, command_word: str, literal: set[str]) -> list[tuple[str, str]]:
+    """Split a transcript at "<command_word> <command>": [("text", ...), ("cmd", name), ...].
+
+    "sic computer" keeps "computer" as text. A command word with nothing after it is
+    the command "" (unknown)."""
+    words = text.split()
+    if not command_word or not any(_norm(w) == command_word for w in words):
+        return [("text", text.strip())]
+    items: list[tuple[str, str]] = []
+    buf: list[str] = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if _norm(w) == command_word:
+            if buf and _norm(buf[-1]) in literal:
+                buf[-1] = w                              # "sic computer": just the word
+                i += 1
+                continue
+            items.append(("text", " ".join(buf).strip().rstrip(",;:").strip()))
+            items.append(("cmd", _norm(words[i + 1]) if i + 1 < len(words) else ""))
+            buf = []
+            i += 2
+            continue
+        buf.append(w)
+        i += 1
+    rest = " ".join(buf).strip()
+    items.append(("text", rest.lstrip(",;:.!? ").strip() if items else rest))
+    return items
+
+
+def _join(*parts: str) -> str:
+    return " ".join(p.strip() for p in parts if p and p.strip())
 
 
 class Hub:
@@ -82,7 +131,11 @@ class Hub:
         self.turn_timeout_s = float(trunk["turn_timeout_s"])
         self.live_stt = bool(trunk.get("live_stt", True))
         self.end_word = str(trunk.get("end_word", "")).strip().lower()
+        self.end_silence_s = float(trunk.get("end_silence_ms", 2000)) / 1000
+        self.command_word = str(trunk.get("command_word", "computer")).strip().lower()
+        self.stem_timeout_s = float(trunk.get("stem_timeout_s", 1800))
         self.literal = {w.lower() for w in trunk.get("literal_words", ["sic"])}
+        self.stems: dict[str, list[dict]] = {}     # per sender: parked contexts, newest last
         self.partial_s = float(trunk.get("partial_ms", 300)) / 1000
         self.stream_gap_s = float(trunk.get("stream_gap_s", 30))
         self.closed: dict[tuple[str, str], float] = {}
@@ -171,6 +224,7 @@ class Hub:
                 turns = [self.turns.pop(k) for k in stale]
                 for k in [k for k, at in self.closed.items() if now - at > CLOSED_KEEP_S]:
                     del self.closed[k]
+            self._expire_stems()
             for t in turns:
                 log.info("turn %s from %s timed out; sending what arrived", t.id, t.sender)
                 if t.frames is not None:
@@ -264,12 +318,13 @@ class Hub:
     def _listen(self, t: Turn) -> None:
         """Feed one turn's audio to its own stream as it arrives; watch for the end word."""
         stream = self.backend.open_stream()
-        cued, last_check, previous = False, 0.0, None
-        quiet_since = time.monotonic()
+        cued, last_check, previous = "", 0.0, None
+        quiet_since = changed_at = time.monotonic()
+        watching = bool(self.end_word or self.end_silence_s)
         try:
             while True:
                 try:
-                    item = t.frames.get(timeout=self.partial_s if self.end_word else 1.0)
+                    item = t.frames.get(timeout=self.partial_s if watching else 1.0)
                 except queue.Empty:
                     item = None                            # a gap: still check the end word
                     if time.monotonic() - quiet_since > self.turn_timeout_s + 5:
@@ -280,13 +335,20 @@ class Hub:
                     stream.feed(item)
                     quiet_since = time.monotonic()
                 now = time.monotonic()
-                if self.end_word and now - last_check >= self.partial_s:
+                if watching and now - last_check >= self.partial_s:
                     last_check = now
                     partial = stream.partial()
+                    if partial != previous:
+                        changed_at = now
                     # The end word must be last *and* unchanged since the previous check,
                     # i.e. followed by a short pause: "process this file" doesn't end the turn.
-                    if partial and partial == previous and self._ends_with_cue(partial):
-                        cued = True
+                    if (self.end_word and partial and partial == previous
+                            and self._ends_with_cue(partial)):
+                        cued = "end word"
+                        break
+                    # Nothing new for end_silence_s: you've stopped talking; send it.
+                    if self.end_silence_s and partial and now - changed_at >= self.end_silence_s:
+                        cued = "silence"
                         break
                     previous = partial
             text = stream.finalize()
@@ -300,11 +362,105 @@ class Hub:
             with self.lock:
                 self.turns.pop((t.sender, t.id), None)
                 self.closed[(t.sender, t.id)] = time.monotonic()
-            self.notice(t.sender, "ended", turn=t.id, reason="end word")
-            log.info("turn %s from %s ended by the end word", t.id, t.sender)
-        t.text = self._clean(text, cued)
-        self.queue.put(t)
-        self.notice(t.sender, "queued", turn=t.id, position=self.queue.qsize())
+            self.notice(t.sender, "ended", turn=t.id, reason=cued)
+            log.info("turn %s from %s ended (%s)", t.id, t.sender, cued)
+        self._dispatch(t, self._clean(text, cued == "end word"))
+
+    # --- commands: "computer pause" / "computer resume" ----------------------------------
+
+    def _dispatch(self, t: Turn, text: str) -> None:
+        """Queue a transcribed turn, split at its commands, with the stem signals in order."""
+        items = parse_commands(text, self.command_word, self.literal)
+        if len(items) == 1:
+            t.text = items[0][1]
+            self.queue.put(t)
+            self.notice(t.sender, "queued", turn=t.id, position=self.queue.qsize())
+            return
+        out: list[Turn] = []
+        spoken = False
+        to, base, cur = t.to, "", []
+
+        def part(text: str, to: str) -> Turn:
+            return Turn(t.sender, to, t.format, f"{t.id}.{len(out)}", text=text)
+
+        def signal(kind: str, sid: str, to: str) -> Turn:
+            return Turn(t.sender, to, t.format, f"{t.id}.{len(out)}",
+                        stem={"stem": kind, "stem_id": sid})
+
+        for kind, value in items:
+            if kind == "text":
+                cur.append(value)
+                continue
+            if value == "resume":
+                done = _join(base, *cur)
+                if done:
+                    out.append(part(done, to))
+                with self.lock:
+                    stack = self.stems.get(t.sender) or []
+                    ctx = stack.pop() if stack else None
+                if ctx is None:
+                    out.append(self._speech(t.sender, "Nothing is paused."))
+                    spoken = True
+                    to, base = t.to, ""
+                else:
+                    out.append(signal("resume", ctx["id"], ctx["to"]))
+                    to, base = ctx["to"], ctx["text"]
+                    self.notice(t.sender, "resumed", turn=t.id, depth=self._depth(t.sender))
+                cur = []
+                continue
+            # "pause", or an unknown command: park this context, open a new one.
+            sid = uuid.uuid4().hex[:12]
+            with self.lock:
+                self.stems.setdefault(t.sender, []).append(
+                    {"id": sid, "text": _join(base, *cur), "to": to, "at": time.monotonic()})
+            out.append(signal("pause", sid, to))
+            self.notice(t.sender, "paused", turn=t.id, depth=self._depth(t.sender),
+                        command=value)
+            if value != "pause":
+                said = f"Unknown command: {value}." if value else "I heard computer, but no command."
+                out.append(self._speech(t.sender, f"{said} You're paused. What did you mean? "
+                                                  "Say computer resume to go back."))
+                spoken = True
+            to, base, cur = t.to, "", []
+        final = _join(base, *cur)
+        if final:
+            out.append(part(final, to))
+        for d in out:
+            self.queue.put(d)
+        if not any(d.text for d in out) and not spoken:
+            # Nothing to send and nothing to say: let the phone listen again right away.
+            self.notice(t.sender, "transcribed", turn=t.id, text="")
+
+    def _depth(self, sender: str) -> int:
+        with self.lock:
+            return len(self.stems.get(sender) or [])
+
+    def _speech(self, to: str, text: str) -> Turn:
+        """A short spoken message from "<command word>" to the sender."""
+        return Turn(self.command_word or "sah", to, "text", f"cmd-{uuid.uuid4().hex[:8]}",
+                    parts=[text.encode()])
+
+    def _expire_stems(self) -> None:
+        if not self.stem_timeout_s:
+            return
+        now = time.monotonic()
+        dropped: list[tuple[str, dict]] = []
+        with self.lock:
+            for sender, stack in self.stems.items():
+                keep = [c for c in stack if now - c["at"] <= self.stem_timeout_s]
+                dropped += [(sender, c) for c in stack if c not in keep]
+                stack[:] = keep
+        for sender, c in dropped:
+            log.info("dropped a paused context of %s (%s): timed out", sender, c["id"])
+            self.queue.put(Turn(sender, c["to"], "audio", f"drop-{c['id']}",
+                                stem={"stem": "drop", "stem_id": c["id"]}))
+            with self.lock:
+                online = sender in self.apps
+            if online:
+                self.notice(sender, "dropped", stem_id=c["id"])
+                minutes = round(self.stem_timeout_s / 60)
+                self.queue.put(self._speech(sender, f"A paused turn from {minutes} minutes ago "
+                                                    "timed out and was dropped."))
 
     # --- the worker: one whole turn at a time ----------------------------------------
 
@@ -323,9 +479,14 @@ class Hub:
         with self.lock:
             receiver = self.apps.get(t.to)
         if receiver is None:
-            self.notice(t.sender, "error", turn=t.id, reason=f"no app named '{t.to}' is registered")
+            if t.stem is None:
+                self.notice(t.sender, "error", turn=t.id, reason=f"no app named '{t.to}' is registered")
             return
         key = protocol.route_key(self.prefix, t.sender, t.to)
+        if t.stem is not None:                 # a command signal: one empty frame, in order
+            self.session.put(key, b"", attachment=protocol.meta(
+                t.sender, t.to, receiver.format, t.id, 0, end=True, **t.stem))
+            return
         seq = -1
         for seq, (chunk, extra) in enumerate(self.convert(t, receiver.format)):
             self.session.put(key, chunk, attachment=protocol.meta(

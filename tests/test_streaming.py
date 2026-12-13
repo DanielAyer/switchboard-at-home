@@ -60,6 +60,28 @@ def _free_port():
         return s.getsockname()[1]
 
 
+class ParseCommandsTest(unittest.TestCase):
+    def parse(self, text):
+        from switchboard_at_home.hub import parse_commands
+        return parse_commands(text, "computer", {"sic"})
+
+    def test_pause_and_resume(self):
+        self.assertEqual(self.parse("and then there was computer pause. Cal, what did I do?"),
+                         [("text", "and then there was"), ("cmd", "pause"),
+                          ("text", "Cal, what did I do?")])
+        self.assertEqual(self.parse("Computer resume, lunch last Sunday with Heather."),
+                         [("text", ""), ("cmd", "resume"), ("text", "lunch last Sunday with Heather.")])
+
+    def test_plain_and_literal(self):
+        self.assertEqual(self.parse("buy a sic computer today"), [("text", "buy a computer today")])
+        self.assertEqual(self.parse("hello there"), [("text", "hello there")])
+
+    def test_unknown_and_missing(self):
+        self.assertEqual(self.parse("note computer banana then more"),
+                         [("text", "note"), ("cmd", "banana"), ("text", "then more")])
+        self.assertEqual(self.parse("note computer"), [("text", "note"), ("cmd", ""), ("text", "")])
+
+
 class CleanTest(unittest.TestCase):
     def setUp(self):
         from switchboard_at_home.hub import Hub
@@ -101,6 +123,8 @@ class StreamingTest(unittest.TestCase):
         cfg["service"]["prefix"] = "sah-stream"
         cfg["trunk"]["turn_timeout_s"] = 2
         cfg["trunk"]["partial_ms"] = 50
+        cfg["trunk"]["end_word"] = "process"        # the optional end word, tested here
+        cfg["trunk"]["end_silence_ms"] = 0          # silence: StemTest
         cls.prefix = "sah-stream"
         cls.backend = ScriptBackend()
         cls.hub = Hub(cfg, backend=cls.backend)
@@ -185,6 +209,117 @@ class StreamingTest(unittest.TestCase):
         self.assertEqual(phone.messages.get(timeout=5).sentences, ["One.", "Two."])
         phone.close()
         agent.close()
+
+
+@unittest.skipUnless(HAS_ZENOH, "needs eclipse-zenoh")
+class StemTest(unittest.TestCase):
+    """Silence ends turns; "computer pause/resume" nest contexts (the example from the design)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import zenoh
+
+        from switchboard_at_home.hub import Hub
+        from switchboard_at_home.zenoh_session import open_session
+
+        endpoint = f"tcp/127.0.0.1:{_free_port()}"
+        rc = zenoh.Config()
+        rc.insert_json5("mode", '"router"')
+        rc.insert_json5("scouting/multicast/enabled", "false")
+        rc.insert_json5("listen/endpoints", json.dumps([endpoint]))
+        cls.router = zenoh.open(rc)
+        cfg = config.defaults()
+        cfg["zenoh"]["connect"] = [endpoint]
+        cfg["service"]["prefix"] = cls.prefix = "sah-stem"
+        cfg["trunk"]["partial_ms"] = 50
+        cfg["trunk"]["end_silence_ms"] = 400
+        cls.backend = ScriptBackend()
+        cls.hub = Hub(cfg, backend=cls.backend)
+        cls.session = open_session(cfg)
+        time.sleep(0.5)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.session.close()
+        cls.hub.close()
+        cls.router.close()
+
+    def _app(self, name, fmt):
+        from switchboard_at_home.client import TrunkApp
+        app = TrunkApp(self.session, self.prefix, name, fmt)
+        time.sleep(0.3)
+        return app
+
+    def say(self, sender, to, turn, *chunks):
+        for i, words in enumerate(chunks):
+            self.session.put(protocol.publisher_key(self.prefix, sender), words.encode(),
+                             attachment=protocol.meta(sender, to, "audio", turn, i))
+            time.sleep(0.05)
+
+    def got(self, app):
+        m = app.messages.get(timeout=5)
+        return (m.meta.get("stem"), m.meta.get("stem_id")) if m.meta.get("stem") else m.text
+
+    def test_silence_ends_the_turn(self):
+        phone, agent = self._app("s1", "audio"), self._app("r1", "text")
+        self.say("s1", "r1", "t1", "cal add ", "milk")            # then nothing: 0.4 s of silence
+        self.assertEqual(agent.messages.get(timeout=5).text, "cal add milk")
+        self.assertEqual(phone.wait_notice("ended", turn="t1")["reason"], "silence")
+        phone.close()
+        agent.close()
+
+    def test_pause_side_talk_resume(self):
+        phone, simon = self._app("s2", "audio"), self._app("r2", "text")
+        self.say("s2", "r2", "a", "and then there was ", "computer pause. ",
+                 "Cal, what did I do last Sunday at 4pm?")
+        kind, sid = self.got(simon)
+        self.assertEqual(kind, "pause")                            # first: the signal
+        self.assertEqual(self.got(simon), "Cal, what did I do last Sunday at 4pm?")
+        self.assertEqual(phone.wait_notice("paused", turn="a")["depth"], 1)
+        self.say("s2", "r2", "b", "Computer resume, ", "lunch last Sunday with Heather.")
+        self.assertEqual(self.got(simon), ("resume", sid))
+        self.assertEqual(self.got(simon), "and then there was lunch last Sunday with Heather.")
+        phone.close()
+        simon.close()
+
+    def test_nested_and_unknown(self):
+        phone, simon = self._app("s3", "audio"), self._app("r3", "text")
+        self.say("s3", "r3", "a", "one ", "computer pause ", "two ", "computer pause ", "three")
+        k1, id1 = self.got(simon)
+        k2, id2 = self.got(simon)
+        self.assertEqual((k1, k2), ("pause", "pause"))
+        self.assertEqual(self.got(simon), "three")
+        self.say("s3", "r3", "b", "computer resume ", "and four")       # back to "two"
+        self.assertEqual(self.got(simon), ("resume", id2))
+        self.assertEqual(self.got(simon), "two and four")
+        self.say("s3", "r3", "c", "computer resume ", "five")           # back to "one"
+        self.assertEqual(self.got(simon), ("resume", id1))
+        self.assertEqual(self.got(simon), "one five")
+        # Unknown: pauses, and the phone is asked what was meant.
+        self.say("s3", "r3", "d", "draft computer banana")
+        self.assertEqual(self.got(simon)[0], "pause")
+        reply = phone.messages.get(timeout=5)
+        self.assertEqual(reply.sender, "computer")
+        self.assertIn("Unknown command: banana", " ".join(reply.sentences))
+        self.say("s3", "r3", "e", "computer resume ", "done")
+        self.assertEqual(self.got(simon)[0], "resume")
+        self.assertEqual(self.got(simon), "draft done")
+        phone.close()
+        simon.close()
+
+    def test_paused_contexts_expire(self):
+        phone, simon = self._app("s4", "audio"), self._app("r4", "text")
+        old = self.hub.stem_timeout_s
+        self.hub.stem_timeout_s = 0.5
+        try:
+            self.say("s4", "r4", "a", "keep this ", "computer pause")
+            kind, sid = self.got(simon)
+            self.assertEqual(self.got(simon), ("drop", sid))            # within a sweep or two
+            self.assertIn("timed out", " ".join(phone.messages.get(timeout=5).sentences))
+        finally:
+            self.hub.stem_timeout_s = old
+        phone.close()
+        simon.close()
 
 
 if __name__ == "__main__":

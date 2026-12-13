@@ -53,10 +53,19 @@ class TerminalViewModel(app: Application) : AndroidViewModel(app) {
         endpoint = prefs.getString("endpoint", "tcp/")!!,
         prefix = prefs.getString("prefix", Protocol.DEFAULT_PREFIX)!!,
         name = prefs.getString("name", defaultName())!!,
-        silenceMs = prefs.getInt("silence_ms", 5000),   // a backstop: say "process" to end a turn
+        silenceMs = silenceSetting(),   // a 2 s pause sends the turn (SaH ends it the same way)
         threshold = prefs.getInt("threshold", 500),
     ))
     val ui: StateFlow<UiState> = _ui
+
+    /** Silence that ends a turn: 2 s. Moves an older saved value (5 s, from the "process"
+     *  days) to 2 s once; after that, whatever you set stays. */
+    private fun silenceSetting(): Int {
+        if (!prefs.getBoolean("silence_2s", false)) {
+            prefs.edit().putInt("silence_ms", 2000).putBoolean("silence_2s", true).apply()
+        }
+        return prefs.getInt("silence_ms", 2000)
+    }
 
     private var link: ZenohLink? = null
     @Volatile private var trunk: Trunk? = null
@@ -244,7 +253,7 @@ class TerminalViewModel(app: Application) : AndroidViewModel(app) {
                 if (phase == Phase.WAITING) viewModelScope.launch(Dispatchers.IO) { waitJob?.cancel(); listen() }
             }
             "ended" -> {
-                // SaH heard the end word: this turn is closed. Stop sending, as after silence.
+                // SaH ended this turn (a 2 s pause, or the end word): stop sending, as after silence.
                 if (phase == Phase.TALKING && n.optString("turn") == turn) {
                     setPhase(Phase.WAITING)
                     viewModelScope.launch(Dispatchers.IO) { mic.stop() }   // closed until the reply plays

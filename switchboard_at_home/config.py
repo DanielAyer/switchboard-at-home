@@ -32,11 +32,23 @@ DEFAULTS: dict[str, Any] = {
         "turn_timeout_s": 10,
         # Transcribe audio for text apps while it arrives (not only after the turn ends).
         "live_stt": True,
-        # Said last, then a short pause, this word ends your turn at once and is dropped
-        # from the text. "" turns it off (turns then end on the app's silence timer).
-        "end_word": "process",
-        # A word right before the end word makes it plain text ("sic process").
+        # A pause this long (no new words in the live transcript) ends your turn and sends it.
+        # 0 turns it off (turns then end on the app's own silence timer).
+        "end_silence_ms": 2000,
+        # Optional: a word that, said last, ends the turn at once and is dropped ("" = off).
+        "end_word": "",
+        # "computer <command>" anywhere in a turn is a command, not text:
+        #   computer pause   park what you've said so far and open a new context: talk to
+        #                    anyone; contexts nest
+        #   computer resume  send what's in the current context, close it, and continue the
+        #                    one before it (its text so far, then what you say next)
+        # Anything else after "computer" pauses too, and asks what you meant.
+        "command_word": "computer",
+        # A word right before the end word or the command word makes it plain text
+        # ("sic computer").
         "literal_words": ["sic"],
+        # Paused contexts nobody resumes are dropped after this many seconds.
+        "stem_timeout_s": 1800,
         # How often the live transcript is checked for the end word.
         "partial_ms": 300,
         # A streamed text turn (sent in parts) ends if no part arrives for this long.

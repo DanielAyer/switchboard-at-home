@@ -68,8 +68,11 @@ A backend is built as `Class(options)` with the `[backend]` table, so it can rea
 | `service.app_grace_s` | `30` | forget a registration whose app hasn't come online within this long |
 | `trunk.turn_timeout_s` | `10` | send an audio turn that never got its end frame after this many quiet seconds |
 | `trunk.live_stt` | `true` | transcribe audio for text apps while it arrives, not only after the turn ends |
-| `trunk.end_word` | `"process"` | said last, then a short pause, ends your turn at once; dropped from the text. `""` turns it off |
-| `trunk.literal_words` | `["sic"]` | a word right before the end word keeps it as text ("sic process") |
+| `trunk.end_silence_ms` | `2000` | a pause this long (no new words) ends your turn and sends it; `0` leaves it to the app's silence timer |
+| `trunk.command_word` | `"computer"` | "computer pause" / "computer resume" (see below) |
+| `trunk.stem_timeout_s` | `1800` | paused contexts nobody resumes are dropped after this long |
+| `trunk.end_word` | `""` | optional: said last, ends your turn at once and is dropped from the text |
+| `trunk.literal_words` | `["sic"]` | a word right before the command word (or end word) keeps it as text ("sic computer") |
 | `trunk.partial_ms` | `300` | how often the live transcript is checked for the end word |
 | `trunk.stream_gap_s` | `30` | a streamed text turn ends if no part arrives for this long |
 
@@ -100,12 +103,23 @@ An app needs one subscription, `<root>/*/<self>`; the second-to-last key segment
 
 ### Ending a turn, and streamed replies
 
-**Ending a turn with "process".** Audio sent to a text app is transcribed while you speak, each turn on its own stream. When "process" is the last word and stays last through one more check (a short pause), SaH ends the turn right away:
-- the word is dropped from the text;
-- the sender gets an `ended` notice;
-- anything else sent in that turn is ignored.
+**Ending a turn: a 2-second pause.** Audio sent to a text app is transcribed while you speak, each turn on its own stream. When the transcript stops changing for 2 seconds (`trunk.end_silence_ms`), SaH ends the turn and sends it; the sender gets an `ended` notice and anything else sent in that turn is ignored. The phone's own silence timer is 2 s as well.
 
-"process this file" doesn't end a turn, because more words follow. "sic process" keeps the word as text. The phone's silence timer (5 s by default now) remains as a backstop.
+**Commands: "computer pause" and "computer resume".** "computer" followed by a command is a command, not text. Commands work anywhere in a turn and nest:
+
+| You say | What happens |
+| --- | --- |
+| "computer pause" | what you've said so far is parked (not sent) and a new context opens: talk to anyone |
+| "computer resume" | the current context is sent and closed; the one before it continues, so its parked text plus what you say next is sent together, to where it was going |
+| "computer" + anything else | pauses as well, and asks what you meant |
+| "sic computer" | just the word |
+
+Example:
+> "… and then there was **computer pause**. Cal, what did I do last Sunday at 4pm?"
+> *cal:* "You had lunch with Heather."
+> "**Computer resume**, lunch last Sunday with Heather."
+
+The recipient gets "… and then there was lunch last Sunday with Heather." Each step reaches the receiver as an empty message with `stem` (`pause`, `resume` or `drop`) and `stem_id` in its metadata, in order, so a router can keep its own context in step: simon clears its sticky target on pause and restores it on resume. Paused contexts are dropped after 30 minutes (`trunk.stem_timeout_s`), with a spoken notice. Because "computer" is a command word, say "sic computer" when you mean the word.
 
 **Streamed replies.** A text app can send its reply to an audio app in parts: the same `turn`, `seq` 0, 1, …, and `end: true` on the last part. SaH queues the turn at its first part and speaks each part as it arrives, so you hear the first sentence while the rest is still being written. A reply sent as one message works as before.
 

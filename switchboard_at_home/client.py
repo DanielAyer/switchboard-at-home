@@ -42,6 +42,7 @@ class Received:
         self.format = meta.get("format")
         self.turn = meta.get("turn")
         self.rate = meta.get("rate", 0)
+        self.meta = meta                    # the first frame's metadata (e.g. stem, stem_id)
         self.parts: list[bytes] = []
         self.sentences: list[str] = []
 
