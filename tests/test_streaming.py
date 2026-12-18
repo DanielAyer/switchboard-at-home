@@ -307,6 +307,24 @@ class StemTest(unittest.TestCase):
         phone.close()
         simon.close()
 
+    def test_memo_passes_through_whole(self):
+        """A phone's recorded memo: no command parsing, no pause cut-off, markers kept."""
+        phone, simon = self._app("s5", "audio"), self._app("r5", "text")
+        meta = {"spool": True, "recorded_at": "2026-12-18T15:10:00", "memo": "m1"}
+        for i, words in enumerate(["cal add dentist ", "computer pause ", "on Friday"]):
+            self.session.put(protocol.publisher_key(self.prefix, "s5"), words.encode(),
+                             attachment=protocol.meta("s5", "r5", "audio", "memo-1", i, **meta))
+            time.sleep(0.6)                                   # longer than end_silence (0.4 s)
+        self.session.put(protocol.publisher_key(self.prefix, "s5"), b"",
+                         attachment=protocol.meta("s5", "r5", "audio", "memo-1", 3, end=True, **meta))
+        m = simon.messages.get(timeout=5)
+        self.assertEqual(m.text, "cal add dentist computer pause on Friday")
+        self.assertEqual((m.meta["spool"], m.meta["recorded_at"], m.meta["memo"]),
+                         (True, "2026-12-18T15:10:00", "m1"))
+        self.assertEqual(phone.wait_notice("delivered", turn="memo-1")["to"], "r5")
+        phone.close()
+        simon.close()
+
     def test_paused_contexts_expire(self):
         phone, simon = self._app("s4", "audio"), self._app("r4", "text")
         old = self.hub.stem_timeout_s

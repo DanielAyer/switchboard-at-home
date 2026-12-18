@@ -64,10 +64,12 @@ class Trunk(
 
     fun newTurn(): String = UUID.randomUUID().toString().take(12)
 
-    /** One 20 ms frame of 16 kHz mono 16-bit LE PCM; end = true on the turn's last frame. */
-    fun sendFrame(to: String, turn: String, seq: Int, frame: ByteArray, end: Boolean) {
+    /** One 20 ms frame of 16 kHz mono 16-bit LE PCM; end = true on the turn's last frame.
+     *  extra: metadata SaH passes on to the receiver (a memo's spool, recorded_at, memo). */
+    fun sendFrame(to: String, turn: String, seq: Int, frame: ByteArray, end: Boolean,
+                  extra: JSONObject? = null) {
         link.put(publisher, frame, audioEncoding,
-            Protocol.meta(name, to, "audio", turn, seq, end, Protocol.AUDIO_IN_RATE))
+            Protocol.meta(name, to, "audio", turn, seq, end, Protocol.AUDIO_IN_RATE, extra))
     }
 
     fun close() {

@@ -127,6 +127,11 @@ The recipient gets "… and then there was lunch last Sunday with Heather." Each
 
 `android/` is a Kotlin app that registers as an audio app, lists the directory, and talks to the app you pick with the phone's mic and speaker. Open it in Android Studio and run it on an Android 11+ phone; see [android/README.md](android/README.md). Its default prefix is `sah`.
 
+
+**Memos (works offline).** The Memos tab records voice memos whenever you like, connected or not. They're kept on the phone in a queue you can play, reorder (▲▼, or "Sort by time"), schedule ("Time": not before a date and time; "Now" clears it) and delete. While connected, due memos go to simon one at a time, in order, each marked `spool=true` with `recorded_at`; a memo leaves the queue only once SaH confirms delivery. SaH passes memos through whole: no "computer" commands, no 2-second cut-off, up to 10 minutes. A memo with no speech in it is kept and marked, not resent.
+
+**Messages while idle.** With no session open, the app stays connected: a message from an agent chimes and waits in the Messages tab; tap ▶ to play it. If the phone is offline altogether, agents' replies go to simon, who keeps them for you and tells you when you're back.
+
 ## Development
 
 ```bash

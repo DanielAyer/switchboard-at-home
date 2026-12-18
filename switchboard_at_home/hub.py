@@ -54,6 +54,10 @@ CHUNK_MS = 100
 END = object()           # closes a live turn's frame queue or a streamed turn's part queue
 CLOSED_KEEP_S = 120      # how long frames of a turn closed by the end word are ignored
 MAX_TURN_S = 60          # a longer audio turn is cut and sent as it stands
+MAX_MEMO_S = 600         # a recorded memo (spool=true) may run longer
+# Sender metadata passed through to the receiver: a phone's recorded memo arrives at simon
+# marked as such, with when it was recorded.
+PASS_THROUGH = ("spool", "recorded_at", "memo")
 
 
 @dataclass
@@ -78,6 +82,7 @@ class Turn:
     text: str | None = None               # live transcription: the finished transcript
     incoming: queue.Queue | None = None   # streamed text: parts waiting to be spoken
     stem: dict | None = None              # a command signal for the receiver (no text)
+    extra: dict = field(default_factory=dict)   # sender metadata passed through (PASS_THROUGH)
 
 
 def _norm(word: str) -> str:
@@ -258,7 +263,8 @@ class Hub:
                 return
             t = self.turns.get(key)
             if t is None:
-                t = self.turns[key] = Turn(sender, str(to), fmt, turn_id)
+                t = self.turns[key] = Turn(sender, str(to), fmt, turn_id,
+                                           extra={k: m[k] for k in PASS_THROUGH if k in m})
                 receiver = self.apps.get(str(to))
                 if fmt == "audio" and self.live_stt and receiver and receiver.format == "text":
                     t.frames = queue.Queue()
@@ -275,7 +281,8 @@ class Hub:
                 else:
                     t.parts.append(data)
             t.last = time.monotonic()
-            too_long = fmt == "audio" and t.size >= MAX_TURN_S * protocol.AUDIO_IN_RATE * 2
+            limit = MAX_MEMO_S if t.extra.get("spool") else MAX_TURN_S
+            too_long = fmt == "audio" and t.size >= limit * protocol.AUDIO_IN_RATE * 2
             done = end or too_long
             if done:
                 del self.turns[key]
@@ -320,7 +327,8 @@ class Hub:
         stream = self.backend.open_stream()
         cued, last_check, previous = "", 0.0, None
         quiet_since = changed_at = time.monotonic()
-        watching = bool(self.end_word or self.end_silence_s)
+        # A recorded memo is sent whole: no end word or pause cuts it short.
+        watching = bool(self.end_word or self.end_silence_s) and not t.extra.get("spool")
         try:
             while True:
                 try:
@@ -370,7 +378,9 @@ class Hub:
 
     def _dispatch(self, t: Turn, text: str) -> None:
         """Queue a transcribed turn, split at its commands, with the stem signals in order."""
-        items = parse_commands(text, self.command_word, self.literal)
+        # A recorded memo is kept word for word: "computer ..." in it isn't a command.
+        items = ([("text", text.strip())] if t.extra.get("spool")
+                 else parse_commands(text, self.command_word, self.literal))
         if len(items) == 1:
             t.text = items[0][1]
             self.queue.put(t)
@@ -490,11 +500,11 @@ class Hub:
         seq = -1
         for seq, (chunk, extra) in enumerate(self.convert(t, receiver.format)):
             self.session.put(key, chunk, attachment=protocol.meta(
-                t.sender, t.to, receiver.format, t.id, seq, **extra))
+                t.sender, t.to, receiver.format, t.id, seq, **{**t.extra, **extra}))
         if seq < 0:
             return  # nothing to send (e.g. no speech heard); convert() told the sender
         self.session.put(key, b"", attachment=protocol.meta(
-            t.sender, t.to, receiver.format, t.id, seq + 1, end=True))
+            t.sender, t.to, receiver.format, t.id, seq + 1, end=True, **t.extra))
         self.notice(t.sender, "delivered", turn=t.id, to=t.to)
 
     def convert(self, t: Turn, target: str):

@@ -33,9 +33,12 @@ object Protocol {
     fun senderOf(key: String): String = key.split("/").let { if (it.size >= 2) it[it.size - 2] else "" }
 
     fun meta(from: String, to: String, format: String, turn: String, seq: Int, end: Boolean,
-             rate: Int? = null): String =
+             rate: Int? = null, extra: JSONObject? = null): String =
         JSONObject().put("from", from).put("to", to).put("format", format).put("turn", turn)
-            .put("seq", seq).put("end", end).apply { rate?.let { put("rate", it) } }.toString()
+            .put("seq", seq).put("end", end).apply {
+                rate?.let { put("rate", it) }
+                extra?.let { e -> e.keys().forEach { k -> put(k, e.get(k)) } }
+            }.toString()
 
     fun parse(text: String?): JSONObject =
         try { if (text.isNullOrBlank()) JSONObject() else JSONObject(text) } catch (e: Exception) { JSONObject() }
