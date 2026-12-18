@@ -196,21 +196,40 @@ class TerminalViewModel(app: Application) : AndroidViewModel(app) {
         trunk ?: error("Not connected")
         _ui.update { it.copy(transcript = "", reply = "") }
         log("session open with $to")
-        listen()
+        listen(opening = true)
     }
 
     // --- the session ------------------------------------------------------------------------
 
-    private fun listen() {
-        preRoll.clear()
-        setPhase(Phase.LISTENING)
-        try { mic.start() } catch (e: Exception) { fail("mic", e); setPhase(Phase.OFF) }
+    private val sessionLock = Any()
+
+    /**
+     * Open the mic for the next turn. Callbacks that arrive late ("listen again" after a
+     * reply, a timeout or an empty transcript) do nothing once the session is closed, so
+     * they can't reopen the mic behind your back.
+     */
+    private fun listen(opening: Boolean = false) {
+        synchronized(sessionLock) {
+            if (!opening && phase == Phase.OFF) return
+            preRoll.clear()
+            setPhase(Phase.LISTENING)
+            try { mic.start() } catch (e: Exception) { fail("mic", e); setPhase(Phase.OFF) }
+        }
+    }
+
+    /** Close the mic while waiting for a reply, unless the next turn has already begun. */
+    private fun pauseMic() {
+        synchronized(sessionLock) {
+            if (phase == Phase.WAITING || phase == Phase.OFF) mic.stop()
+        }
     }
 
     private fun endSession() {
-        setPhase(Phase.OFF)
-        waitJob?.cancel()
-        mic.stop()
+        synchronized(sessionLock) {
+            setPhase(Phase.OFF)
+            waitJob?.cancel()
+            mic.stop()
+        }
         speaker.flush()
         _ui.update { it.copy(level = 0) }
     }
@@ -240,7 +259,7 @@ class TerminalViewModel(app: Application) : AndroidViewModel(app) {
                 if (done) {
                     send(t, to, ByteArray(0), true)
                     setPhase(Phase.WAITING)
-                    viewModelScope.launch(Dispatchers.IO) { mic.stop() }   // closed until the reply plays
+                    viewModelScope.launch(Dispatchers.IO) { pauseMic() }   // closed until the reply plays
                     startReplyTimer()
                 }
             }
@@ -320,7 +339,7 @@ class TerminalViewModel(app: Application) : AndroidViewModel(app) {
                 // SaH ended this turn (a 2 s pause, or the end word): stop sending, as after silence.
                 if (phase == Phase.TALKING && n.optString("turn") == turn) {
                     setPhase(Phase.WAITING)
-                    viewModelScope.launch(Dispatchers.IO) { mic.stop() }   // closed until the reply plays
+                    viewModelScope.launch(Dispatchers.IO) { pauseMic() }   // closed until the reply plays
                     startReplyTimer()
                 }
             }

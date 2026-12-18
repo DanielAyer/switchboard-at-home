@@ -11,14 +11,19 @@ import java.util.concurrent.TimeUnit
 
 /** Mic: 16 kHz mono 16-bit, delivered as 640-byte (20 ms) little-endian frames. */
 class Mic(private val onFrame: (ByteArray) -> Unit) {
-    @Volatile private var running = false
-    private var thread: Thread? = null
+    /** One open recording. Its own stop flag, so an old thread can never be revived. */
+    private class Session(val rec: AudioRecord) {
+        @Volatile var running = true
+        var thread: Thread? = null
+    }
+
+    private var current: Session? = null
 
     /** Caller must hold RECORD_AUDIO. */
     @SuppressLint("MissingPermission")
     @Synchronized
     fun start() {
-        if (running) return
+        if (current != null) return
         val minBuf = AudioRecord.getMinBufferSize(
             Protocol.AUDIO_IN_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         // VOICE_COMMUNICATION turns on the phone's own echo canceller / noise suppressor.
@@ -30,16 +35,22 @@ class Mic(private val onFrame: (ByteArray) -> Unit) {
             rec.release()
             throw IllegalStateException("Microphone could not be opened")
         }
-        running = true
-        rec.startRecording()
-        thread = Thread({
+        try {
+            rec.startRecording()
+        } catch (e: Exception) {
+            rec.release()
+            throw e
+        }
+        val s = Session(rec)
+        current = s
+        s.thread = Thread({
             val samples = ShortArray(Protocol.FRAME_BYTES / 2)
             try {
-                while (running) {
+                while (s.running) {
                     var got = 0
-                    while (running && got < samples.size) {
+                    while (s.running && got < samples.size) {
                         val n = rec.read(samples, got, samples.size - got)
-                        if (n < 0) { running = false; break }
+                        if (n <= 0) { s.running = false; break }
                         got += n
                     }
                     if (got < samples.size) break
@@ -49,20 +60,25 @@ class Mic(private val onFrame: (ByteArray) -> Unit) {
                         frame[2 * i] = (v and 0xFF).toByte()
                         frame[2 * i + 1] = ((v shr 8) and 0xFF).toByte()
                     }
-                    onFrame(frame)
+                    try { onFrame(frame) } catch (_: Exception) { }
                 }
             } finally {
-                rec.stop()
-                rec.release()
+                s.running = false
+                synchronized(s) { runCatching { rec.stop() }; rec.release() }
             }
         }, "mic").apply { start() }
     }
 
+    /** Stop and release the mic. Safe to call from any thread, any number of times. */
     @Synchronized
     fun stop() {
-        running = false
-        thread?.join(500)
-        thread = null
+        val s = current ?: return
+        current = null
+        s.running = false
+        // Wake a blocked read() so the thread ends now; it releases the recorder itself.
+        synchronized(s) { runCatching { s.rec.stop() } }
+        val t = s.thread
+        if (t != null && t !== Thread.currentThread()) t.join(2000)
     }
 }
 
