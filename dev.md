@@ -6,7 +6,7 @@ updated: 2026-12-27
 ---
 # switchboard-at-home (SaH, the trunk hub): development context
 
-**Start here.** Clone `agents_at_home` from github.com/DanielAyer, then the other repos listed in its `dev/system.md`, all side by side. Run `python3 agents_at_home/dev/devctx.py load switchboard-at-home` and read its output. It includes this file and the working rules.
+**Start here.** Clone `at_home` from github.com/DanielAyer, then the other repos listed in its `dev/system.md`, all side by side. Run `python3 at_home/dev/devctx.py load switchboard-at-home` and read its output. It includes this file and the working rules.
 
 The phone app moved to its own repo, `aah_mobile`, on 2026-12-27. The two share no code.
 
