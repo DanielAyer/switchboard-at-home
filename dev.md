@@ -6,9 +6,9 @@ updated: 2026-12-27
 ---
 # switchboard-at-home (SaH, the trunk hub): development context
 
-**Start here.** Clone `stt-tts`, `switchboard-at-home`, `sah-agents` and `agents_at_home` from github.com/DanielAyer side by side. Run `python3 agents_at_home/dev/devctx.py load switchboard-at-home` and read its output. It includes this file and the working rules.
+**Start here.** Clone `agents_at_home` from github.com/DanielAyer, then the other repos listed in its `dev/system.md`, all side by side. Run `python3 agents_at_home/dev/devctx.py load switchboard-at-home` and read its output. It includes this file and the working rules.
 
-This covers the Python service. The Android app in `android/` is its own component, `phone`, with its own `dev.md`.
+The phone app moved to its own repo, `aah_mobile`, on 2026-12-27. The two share no code.
 
 ## 1. Now
 
@@ -175,7 +175,7 @@ None.
 - **Threads:** Zenoh callbacks take frames in; one listener thread per live turn; one worker delivers. Only the worker calls `synthesize`, because stt-tts allows one caller at a time. Keep it so.
 - **`self.lock` guards** `apps`, `turns`, `closed` and `stems`. Don't call Zenoh or the backend while holding it.
 - **Order matters:** a stem signal and the text around it go through the same queue. simon depends on that.
-- **Three files know the protocol:** `protocol.py` here, `Protocol.kt` in the phone, and the pass-through list in `hub.py`. Change them together, through the contract.
+- **Three files know the protocol:** `protocol.py` here, `Protocol.kt` in the aah_mobile repo, and the pass-through list in `hub.py`. Change them together, through the contract.
 
 ## 6. Build, test, deliver
 
